@@ -1,0 +1,34 @@
+[package]
+name = "core-crypto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow      = "1"
+hex         = "0.4"
+hex-literal = "1"
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1"
+
+# ── Hashing (pure Rust, zkVM-compatible) ──────────────────────────────────────
+sha1   = { version = "0.11", features = ["oid"] }
+sha2   = { version = "0.11", features = ["oid"] }
+digest = "0.11"
+
+# ── RSA PKCS#1 v1.5 + RSA-PSS (pure Rust) ────────────────────────────────────
+rsa = "0.10.0-rc.18"
+
+# ── ECDSA — NIST curves (pure Rust) ──────────────────────────────────────────
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+p521 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+
+# ── ECDSA — Brainpool curves ─────────────────────────────────────────────────
+# The "algorithm" feature enables the generic VerifyingKey; "der" enables
+# Signature::from_der.
+ecdsa = { version = "0.17", features = ["der", "algorithm"] }
+bp256 = { version = "0.14.0-rc.15", features = ["arithmetic", "ecdsa", "pkcs8"] }
+bp384 = { version = "0.14.0-rc.15", features = ["arithmetic", "ecdsa", "pkcs8"] }
+
+# Local bp512 (brainpoolP512r1) — Germany's CSCA variant (different a from RFC 5639)
+bp512 = { path = "../elliptic-curves/bp512", features = ["arithmetic", "ecdsa", "pkcs8"] }

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "src/circuits",
+    "src/circuits/ICAO9303",
+    "src/core-crypto",
+    "src/elliptic-curves",
+    "src/elliptic-curves/bp512",
+]
+
+# hybrid-array 0.4.13 lacks an ArraySize impl for 513 (= bp512 scalar NUM_BITS + 1,
+# needed by the wnaf crate). Patched fork adds `513 => U513`.
+[patch.crates-io]
+hybrid-array = { git = "https://github.com/ciphercurve/hybrid-array", branch = "riscpass" }

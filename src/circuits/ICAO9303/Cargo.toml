@@ -1,0 +1,20 @@
+[package]
+name = "ICAO9303"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ICAO9303"
+path = "src/main.rs"
+
+[dependencies]
+sp1-zkvm    = "6.3.1"
+core-crypto = { path = "../../core-crypto" }
+anyhow      = "1"
+hex         = "0.4"
+serde       = { version = "1", features = ["derive"] }
+sha2        = "0.11"
+digest      = "0.11"

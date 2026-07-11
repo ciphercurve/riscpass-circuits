@@ -1,0 +1,4 @@
+# Real passport JSON exports and CSCA certificates — never commit these.
+*.json
+*.pem
+*.der
