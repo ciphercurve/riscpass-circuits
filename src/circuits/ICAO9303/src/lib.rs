@@ -17,7 +17,7 @@ use digest::Digest as _;
 
 use core_crypto::cert::parse_cert_der;
 use core_crypto::mrz::{parse_dg1, MrzData};
-use core_crypto::sod::parse_sod;
+use core_crypto::sod::{parse_sod, verify_signed_attributes};
 use core_crypto::verify::{compute_hash, verify_cert_signature};
 
 pub use core_crypto::common::{
@@ -59,6 +59,11 @@ pub fn prove(input: &PassportInput) -> anyhow::Result<PassportProof> {
         &sod.digest_algorithm_oid,
     )?;
 
+    // -- 5b. Bind the signed attributes to the DG hash list ----------------
+    // The signature covers signedAttrs only; the hash list in eContent is
+    // authenticated through the messageDigest attribute.
+    verify_signed_attributes(&sod)?;
+
     // -- 6. Verify each provided DG hash against the SOD hash list --------
     let mut verified_dgs: Vec<u8> = Vec::new();
     for (&dg_num, dg_bytes) in &input.dg_bytes {
@@ -75,6 +80,10 @@ pub fn prove(input: &PassportInput) -> anyhow::Result<PassportProof> {
         }
     }
     verified_dgs.sort_unstable();
+    anyhow::ensure!(
+        verified_dgs.contains(&1),
+        "DG1 is not covered by the SOD hash list"
+    );
 
     // -- 7. Parse DG1 / MRZ -----------------------------------------------
     let dg1_bytes = input

@@ -127,6 +127,10 @@ fn run_chain(json_path: &str, csca_pem_path: &str) {
     .expect("DSC→SOD signature");
     println!("  DSC→SOD       : OK");
 
+    // Step 4b: signedAttrs messageDigest binds the DG hash list
+    core_crypto::sod::verify_signed_attributes(&sod).expect("signed attributes");
+    println!("  messageDigest : OK");
+
     // Step 5: verify each DG hash
     for (&dg_num, dg_data) in &dg_bytes {
         if let Some(stored) = sod.dg_hashes.get(&dg_num) {

@@ -8,6 +8,16 @@ use std::collections::HashMap;
 use anyhow::{anyhow, bail, Result};
 
 use crate::asn1::{parse_children, parse_oid, parse_tlv, retag_tlv};
+use crate::verify::compute_hash;
+
+/// CMS `signedData` content type.
+const OID_SIGNED_DATA: &str = "1.2.840.113549.1.7.2";
+/// ICAO 9303 LDS Security Object content type (`id-icao-mrtd-security-ldsSecurityObject`).
+pub const OID_LDS_SECURITY_OBJECT: &str = "2.23.136.1.1.1";
+/// CMS signed attribute `contentType` (RFC 5652, 11.1).
+const OID_ATTR_CONTENT_TYPE: &str = "1.2.840.113549.1.9.3";
+/// CMS signed attribute `messageDigest` (RFC 5652, 11.2).
+const OID_ATTR_MESSAGE_DIGEST: &str = "1.2.840.113549.1.9.4";
 
 /// All data extracted from the EF.SOD needed for verification.
 #[derive(Debug)]
@@ -28,8 +38,10 @@ pub struct ParsedSod {
     /// - signedAttrs present → DER(signedAttrs) with tag 0xA0 replaced by 0x31
     /// - signedAttrs absent  → raw eContent bytes
     pub signed_data_bytes: Vec<u8>,
-    /// Raw eContent bytes (used to verify the message-digest signed attribute).
+    /// Raw eContent bytes (the DER LDSSecurityObject holding `dg_hashes`).
     pub econtent_bytes: Vec<u8>,
+    /// OID of encapContentInfo.eContentType.
+    pub econtent_type_oid: String,
     /// True when signedAttrs were present in signerInfo.
     pub has_signed_attrs: bool,
     /// The raw signed-attrs bytes with their original 0xA0 tag (for verbose display).
@@ -70,7 +82,7 @@ pub fn parse_sod(raw: &[u8]) -> Result<ParsedSod> {
         );
     }
     let content_type_oid = parse_oid(ci_children[0].value);
-    if content_type_oid != "1.2.840.113549.1.7.2" {
+    if content_type_oid != OID_SIGNED_DATA {
         bail!(
             "ContentInfo: expected signedData OID (1.2.840.113549.1.7.2), got {}",
             content_type_oid
@@ -184,6 +196,13 @@ pub fn parse_sod(raw: &[u8]) -> Result<ParsedSod> {
             eci_children[1].tag
         );
     }
+    if eci_children[0].tag != 0x06 {
+        bail!(
+            "encapContentInfo child 0: expected OID (0x06), got 0x{:02X}",
+            eci_children[0].tag
+        );
+    }
+    let econtent_type_oid = parse_oid(eci_children[0].value);
     let econtent_os = parse_tlv(eci_children[1].value)?;
     if econtent_os.tag != 0x04 {
         bail!(
@@ -230,12 +249,122 @@ pub fn parse_sod(raw: &[u8]) -> Result<ParsedSod> {
         signer_info_signature,
         signed_data_bytes,
         econtent_bytes,
+        econtent_type_oid,
         has_signed_attrs,
         signed_attrs_raw,
     })
 }
 
+/// Binds the signed bytes to the data-group hash list.
+///
+/// The DSC signature covers `signed_data_bytes`. With signedAttrs present (the
+/// normal case for passports) that is only the attribute set, so the
+/// LDSSecurityObject in eContent, and with it every DG hash, is authenticated
+/// solely through the `messageDigest` attribute. This checks, per RFC 5652
+/// section 5.4 and ICAO 9303-10:
+///
+/// - eContentType is the LDS Security Object;
+/// - exactly one `contentType` attribute, equal to eContentType;
+/// - exactly one `messageDigest` attribute, equal to the signerInfo digest of eContent.
+///
+/// Without this, the signedAttrs and signature of any genuine passport could be
+/// reused with an arbitrary hash list, and so with arbitrary DG1 data.
+pub fn verify_signed_attributes(sod: &ParsedSod) -> Result<()> {
+    if sod.econtent_type_oid != OID_LDS_SECURITY_OBJECT {
+        bail!(
+            "eContentType is {}, expected LDS Security Object ({})",
+            sod.econtent_type_oid,
+            OID_LDS_SECURITY_OBJECT
+        );
+    }
+    let Some(attrs_raw) = &sod.signed_attrs_raw else {
+        // No signedAttrs: the signature covers eContent directly.
+        return Ok(());
+    };
+
+    let mut content_type: Option<String> = None;
+    let mut message_digest: Option<Vec<u8>> = None;
+    for (oid, values) in parse_signed_attributes(attrs_raw)? {
+        let [value] = values.as_slice() else {
+            bail!("signed attribute {} must have exactly one value", oid);
+        };
+        match oid.as_str() {
+            OID_ATTR_CONTENT_TYPE => {
+                let tlv = parse_tlv(value)?;
+                if tlv.tag != 0x06 {
+                    bail!("contentType attribute: expected OID");
+                }
+                if content_type.replace(parse_oid(tlv.value)).is_some() {
+                    bail!("duplicate contentType attribute");
+                }
+            }
+            OID_ATTR_MESSAGE_DIGEST => {
+                let tlv = parse_tlv(value)?;
+                if tlv.tag != 0x04 {
+                    bail!("messageDigest attribute: expected OCTET STRING");
+                }
+                if message_digest.replace(tlv.value.to_vec()).is_some() {
+                    bail!("duplicate messageDigest attribute");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let content_type =
+        content_type.ok_or_else(|| anyhow!("signedAttrs: contentType attribute missing"))?;
+    if content_type != sod.econtent_type_oid {
+        bail!(
+            "contentType attribute {} does not match eContentType {}",
+            content_type,
+            sod.econtent_type_oid
+        );
+    }
+    let message_digest =
+        message_digest.ok_or_else(|| anyhow!("signedAttrs: messageDigest attribute missing"))?;
+    let computed = compute_hash(&sod.digest_algorithm_oid, &sod.econtent_bytes)?;
+    if computed != message_digest {
+        bail!(
+            "messageDigest mismatch: signed {} != hash(eContent) {}",
+            hex::encode(&message_digest),
+            hex::encode(&computed)
+        );
+    }
+    Ok(())
+}
+
 // ── Internal parsers ─────────────────────────────────────────────────────────
+
+/// Raw DER bytes of each value in a CMS attribute.
+type AttributeValues = Vec<Vec<u8>>;
+
+/// Parse signedAttrs (`[0] IMPLICIT SET OF Attribute`) into `(attrType OID, values)`.
+///
+/// ```asn1
+/// Attribute ::= SEQUENCE { attrType OBJECT IDENTIFIER, attrValues SET OF AttributeValue }
+/// ```
+fn parse_signed_attributes(attrs_raw: &[u8]) -> Result<Vec<(String, AttributeValues)>> {
+    let set = parse_tlv(attrs_raw)?;
+    let mut attributes = Vec::new();
+    for attr in parse_children(set.value)? {
+        if attr.tag != 0x30 {
+            bail!("signed attribute: expected SEQUENCE, got 0x{:02X}", attr.tag);
+        }
+        let parts = parse_children(attr.value)?;
+        if parts.len() != 2 || parts[0].tag != 0x06 || parts[1].tag != 0x31 {
+            bail!("signed attribute: expected SEQUENCE {{ OID, SET }}");
+        }
+        let mut values = Vec::new();
+        let mut pos = 0usize;
+        while pos < parts[1].value.len() {
+            let tlv = parse_tlv(&parts[1].value[pos..])?;
+            values.push(parts[1].value[pos..pos + tlv.total_len].to_vec());
+            pos += tlv.total_len;
+        }
+        attributes.push((parse_oid(parts[0].value), values));
+    }
+    Ok(attributes)
+}
 
 /// Parsed SignerInfo fields:
 /// `(digestAlgOid, signatureAlgOid, signatureBytes, signedAttrsRaw)`.
@@ -439,5 +568,157 @@ mod tests {
     #[test]
     fn test_extract_first_cert_empty() {
         assert!(extract_first_cert(&[]).is_err());
+    }
+
+    // ── Synthetic SOD builder ───────────────────────────────────────────────
+
+    use sha2::{Digest, Sha256};
+
+    const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+    const SHA256_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+    const SIGNED_DATA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02];
+    const LDS_SO: &[u8] = &[0x67, 0x81, 0x08, 0x01, 0x01, 0x01];
+    const ATTR_CONTENT_TYPE: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03];
+    const ATTR_MESSAGE_DIGEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04];
+
+    fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match value.len() {
+            n if n < 0x80 => out.push(n as u8),
+            n if n < 0x100 => out.extend([0x81, n as u8]),
+            n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        tlv(0x30, &parts.concat())
+    }
+
+    fn alg(oid: &[u8]) -> Vec<u8> {
+        seq(&[tlv(0x06, oid), vec![0x05, 0x00]])
+    }
+
+    fn attr(oid: &[u8], values: &[Vec<u8>]) -> Vec<u8> {
+        seq(&[tlv(0x06, oid), tlv(0x31, &values.concat())])
+    }
+
+    /// LDSSecurityObject with SHA-256 hashes of the given DGs.
+    fn lds_security_object(dgs: &[(u8, &[u8])]) -> Vec<u8> {
+        let hashes: Vec<Vec<u8>> = dgs
+            .iter()
+            .map(|(n, data)| seq(&[tlv(0x02, &[*n]), tlv(0x04, &Sha256::digest(data))]))
+            .collect();
+        seq(&[tlv(0x02, &[0]), alg(SHA256), seq(&hashes)])
+    }
+
+    /// EF.SOD whose signedAttrs are `attrs` and whose eContent is `econtent`.
+    /// The signature is a placeholder: these tests exercise the binding between
+    /// signedAttrs and eContent, which holds independently of the signature check.
+    fn sod(econtent_type: &[u8], econtent: &[u8], attrs: &[Vec<u8>]) -> Vec<u8> {
+        let encap = seq(&[tlv(0x06, econtent_type), tlv(0xA0, &tlv(0x04, econtent))]);
+        let dummy_cert = seq(&[seq(&[tlv(0x02, &[1])])]);
+        let signer_info = seq(&[
+            tlv(0x02, &[1]),
+            tlv(0x80, &[0xAA; 20]),
+            alg(SHA256),
+            tlv(0xA0, &attrs.concat()),
+            alg(SHA256_RSA),
+            tlv(0x04, &[0x55; 256]),
+        ]);
+        let signed_data = seq(&[
+            tlv(0x02, &[3]),
+            tlv(0x31, &alg(SHA256)),
+            encap,
+            tlv(0xA0, &dummy_cert),
+            tlv(0x31, &signer_info),
+        ]);
+        tlv(
+            0x77,
+            &seq(&[tlv(0x06, SIGNED_DATA), tlv(0xA0, &signed_data)]),
+        )
+    }
+
+    fn standard_attrs(econtent: &[u8]) -> Vec<Vec<u8>> {
+        vec![
+            attr(ATTR_CONTENT_TYPE, &[tlv(0x06, LDS_SO)]),
+            attr(ATTR_MESSAGE_DIGEST, &[tlv(0x04, &Sha256::digest(econtent))]),
+        ]
+    }
+
+    const DG1: &[u8] = b"P<UTOERIKSSON<<ANNA<MARIA";
+    const FORGED_DG1: &[u8] = b"P<UTOMALLORY<<EVE";
+
+    #[test]
+    fn signed_attributes_accept_matching_econtent() {
+        let econtent = lds_security_object(&[(1, DG1)]);
+        let parsed = parse_sod(&sod(LDS_SO, &econtent, &standard_attrs(&econtent))).unwrap();
+        assert_eq!(parsed.econtent_type_oid, OID_LDS_SECURITY_OBJECT);
+        verify_signed_attributes(&parsed).unwrap();
+    }
+
+    #[test]
+    fn signed_attributes_reject_swapped_hash_list() {
+        // Keep the signed attributes (and so the signature) of a genuine SOD,
+        // but replace eContent with a hash list for a forged DG1.
+        let genuine = lds_security_object(&[(1, DG1)]);
+        let forged = lds_security_object(&[(1, FORGED_DG1)]);
+        let parsed = parse_sod(&sod(LDS_SO, &forged, &standard_attrs(&genuine))).unwrap();
+        assert_eq!(
+            parsed.signed_data_bytes,
+            parse_sod(&sod(LDS_SO, &genuine, &standard_attrs(&genuine)))
+                .unwrap()
+                .signed_data_bytes,
+            "the signed bytes are unchanged, so the signature alone cannot catch this"
+        );
+        let err = verify_signed_attributes(&parsed).unwrap_err();
+        assert!(err.to_string().contains("messageDigest mismatch"), "{err}");
+    }
+
+    #[test]
+    fn signed_attributes_require_message_digest() {
+        let econtent = lds_security_object(&[(1, DG1)]);
+        let attrs = vec![attr(ATTR_CONTENT_TYPE, &[tlv(0x06, LDS_SO)])];
+        let parsed = parse_sod(&sod(LDS_SO, &econtent, &attrs)).unwrap();
+        assert!(verify_signed_attributes(&parsed).is_err());
+    }
+
+    #[test]
+    fn signed_attributes_reject_duplicate_message_digest() {
+        let econtent = lds_security_object(&[(1, DG1)]);
+        let mut attrs = standard_attrs(&econtent);
+        attrs.push(attr(
+            ATTR_MESSAGE_DIGEST,
+            &[tlv(0x04, &Sha256::digest(&econtent))],
+        ));
+        let parsed = parse_sod(&sod(LDS_SO, &econtent, &attrs)).unwrap();
+        assert!(verify_signed_attributes(&parsed).is_err());
+    }
+
+    #[test]
+    fn signed_attributes_reject_multiple_values() {
+        let econtent = lds_security_object(&[(1, DG1)]);
+        let digest = tlv(0x04, &Sha256::digest(&econtent));
+        let attrs = vec![
+            attr(ATTR_CONTENT_TYPE, &[tlv(0x06, LDS_SO)]),
+            attr(ATTR_MESSAGE_DIGEST, &[digest.clone(), digest]),
+        ];
+        let parsed = parse_sod(&sod(LDS_SO, &econtent, &attrs)).unwrap();
+        assert!(verify_signed_attributes(&parsed).is_err());
+    }
+
+    #[test]
+    fn signed_attributes_require_lds_content_type() {
+        let econtent = lds_security_object(&[(1, DG1)]);
+        let attrs = vec![
+            attr(ATTR_CONTENT_TYPE, &[tlv(0x06, SIGNED_DATA)]),
+            attr(ATTR_MESSAGE_DIGEST, &[tlv(0x04, &Sha256::digest(&econtent))]),
+        ];
+        let parsed = parse_sod(&sod(LDS_SO, &econtent, &attrs)).unwrap();
+        assert!(verify_signed_attributes(&parsed).is_err());
+
+        let parsed = parse_sod(&sod(SIGNED_DATA, &econtent, &attrs)).unwrap();
+        assert!(verify_signed_attributes(&parsed).is_err());
     }
 }

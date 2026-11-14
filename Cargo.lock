@@ -652,6 +652,7 @@ dependencies = [
 [[package]]
 name = "hybrid-array"
 version = "0.4.13"
+source = "git+https://github.com/ciphercurve/hybrid-array?branch=riscpass#e2c3b982609e47e705a6a10d7a43907192ca84b1"
 dependencies = [
  "subtle",
  "typenum",
