@@ -86,7 +86,11 @@ python3 src/circuits/test/e2e_server.py         # real proofs + real server
 * `e2e_server.py` proves with the same noir_rs as the phone, posts to a
   local `passport-verify-server`, and compares the stored record with
   `extract_public_values` of the SP1 journal; tampered proofs, public inputs,
-  replays, other DSCs / circuits / disclosure requests must fail.
+  replays, other DSCs / circuits / disclosure requests must fail. Every
+  stored record must also pass `passport-verify verify-record` (independent
+  verification from public data: CSCA Merkle proof -> CSCA signs DSC -> DSC
+  key == proof's key -> proof -> public values), and tampered records (public
+  values, key, DSC, CSCA, root, circuit, proof bytes) must fail it.
 * The app's Dart port of `prepare_inputs.py` is checked against it in
   riscpass-mobile `test/noir_inputs_test.dart` (fixtures:
   `test/make_app_fixtures.py`).

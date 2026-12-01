@@ -129,6 +129,14 @@ def main(variants):
                 check(f"{v}: csca/dsc subjects, verified_dgs",
                       pv["csca"] and pv["dsc"] and pv["verified_dgs"] == [1],
                       f"verified_dgs new={pv['verified_dgs']} old={old['verified_dgs']}")
+                # Independent verification of the stored record, as anyone
+                # would: GET /users/{key} -> passport-verify verify-record
+                ok, out = verify_record(rec, tmp)
+                check(f"{v}: stored record verifies independently", ok, out.splitlines()[0] if out else "")
+                for name, bad in tampered_records(rec, cases, n).items():
+                    ok, out = verify_record(bad, tmp)
+                    check(f"{v}: verify-record rejects record with {name}", not ok,
+                          (out.strip().splitlines() or [""])[-1][:120])
 
             if n > 1:
                 continue  # attacks on two algorithms are enough at system level
@@ -184,6 +192,44 @@ def main(variants):
         srv.terminate()
     print(f"\n{'all passed' if not failures else f'{failures} FAILED'} (server log: {tmp}/server.log)")
     return failures
+
+
+def verify_record(rec, tmp):
+    f = tmp / "record.json"
+    f.write_text(json.dumps(rec))
+    r = subprocess.run([HOST, "verify-record", str(f)], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.startswith("VALID"), r.stdout + r.stderr
+
+
+def tampered_records(rec, cases, n):
+    import base64, copy
+    other_p = cases[(n + 1) % len(cases)][1]
+    _, _, other_dsc, _ = prepare(other_p, [False] * 8, None, bytes(32))
+    other_csca = cases[(n + 1) % len(cases)][2]
+    out = {}
+
+    def t(name, f):
+        r = copy.deepcopy(rec)
+        f(r)
+        out[name] = r
+    t("name changed", lambda r: r["public_values"].__setitem__("name", "MALLORY X"))
+    t("nationality changed", lambda r: r["public_values"].__setitem__("nationality", "XXX"))
+    t("uid changed", lambda r: r["public_values"].__setitem__("passport_uid", "00" * 32))
+    t("age result flipped", lambda r: r["public_values"]["age_check"].__setitem__("is_over_age", False))
+    t("extra disclosed field", lambda r: r["public_values"].__setitem__("date_of_birth", "740812"))
+    t("other public key", lambda r: r.__setitem__("public_key", "ab" * 32))
+    t("other DSC", lambda r: r["attestation"].__setitem__("dsc", other_dsc.hex()))
+    t("untrusted CSCA", lambda r: r["attestation"].__setitem__("csca", other_csca.hex()))
+    t("other Merkle root", lambda r: r["attestation"].__setitem__("csca_merkle_root", "11" * 32))
+    t("other circuit", lambda r: r["attestation"].__setitem__(
+        "circuit", "ecdsa_p256_sha256" if "rsa" in r["attestation"]["circuit"] else "rsa_pkcs1_2048_sha256"))
+
+    def flip_proof(r):
+        b = bytearray(base64.b64decode(r["proof_bytes"]))
+        b[-100] ^= 1
+        r["proof_bytes"] = base64.b64encode(bytes(b)).decode()
+    t("proof byte flipped", flip_proof)
+    return out
 
 
 def _retarget(bad, old, new):
