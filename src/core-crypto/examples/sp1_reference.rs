@@ -1,16 +1,16 @@
-//! ICAO 9303 passport-verification circuit logic.
+//! Reference implementation for the Noir circuits' differential tests
+//! (src/circuits/test/differential.py): the SP1 circuit's `prove()` and
+//! `build_disclosed_fields()` copied VERBATIM from
+//! `src/circuits/ICAO9303/src/lib.rs` at main (4e9f363), run natively.
 //!
-//! Proves passport validity and produces a selective-disclosure journal.
-//!
-//! Private inputs  -> [`PassportInput`]  (SOD, DGs, CSCA cert, Merkle proof, disclosure request)
-//! Public outputs  -> [`PassportProof`]  (UID, CSCA subject, Merkle root, disclosed fields, ...)
-//!
-//! The pure verification logic lives in [`prove`]; the SP1 guest entrypoint in
-//! `src/main.rs` is a thin wrapper around it, so the same code can be tested
-//! natively.
+//! usage: sp1_reference prove   < PassportInput JSON   -> PassportProof JSON | {"error"}
+//!        sp1_reference decode  < {"mrz", "reveal_fields"} -> disclosed fields
+//!        sp1_reference dsc     < {"csca_der", "dsc_der"} -> {"ok"} | {"error"}
+//!          (the server's CSCA -> DSC check, `CscaRegistry::find_csca_for_dsc`)
 
-#![allow(non_snake_case)]
+use std::io::Read as _;
 
+// Imports exactly as in main:src/circuits/ICAO9303/src/lib.rs
 use std::collections::BTreeMap;
 
 use digest::Digest as _;
@@ -25,6 +25,7 @@ pub use core_crypto::common::{
     PassportProof,
 };
 
+// ── Verbatim from main:src/circuits/ICAO9303/src/lib.rs ──────────────────────
 /// Verify the full CSCA -> DSC -> SOD -> DG chain and build the public journal.
 pub fn prove(input: &PassportInput) -> anyhow::Result<PassportProof> {
     // -- 1. Parse EF.SOD ---------------------------------------------------
@@ -145,4 +146,47 @@ fn build_disclosed_fields(mrz: &MrzData, request: &DisclosureRequest) -> BTreeMa
         }
     }
     map
+}
+// ── End verbatim ─────────────────────────────────────────────────────────────
+
+fn main() -> anyhow::Result<()> {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let mut stdin = String::new();
+    std::io::stdin().read_to_string(&mut stdin)?;
+    let out = match mode.as_str() {
+        "prove" => {
+            let input: PassportInput = serde_json::from_str(&stdin)?;
+            match prove(&input) {
+                Ok(p) => serde_json::to_value(p)?,
+                Err(e) => serde_json::json!({ "error": format!("{:#}", e) }),
+            }
+        }
+        "decode" => {
+            let v: serde_json::Value = serde_json::from_str(&stdin)?;
+            let mrz = core_crypto::mrz::parse_mrz_string(v["mrz"].as_str().unwrap())?;
+            let request = DisclosureRequest {
+                reveal_fields: serde_json::from_value(v["reveal_fields"].clone())?,
+                age_check: None,
+            };
+            serde_json::to_value(build_disclosed_fields(&mrz, &request))?
+        }
+        "dsc" => {
+            let v: serde_json::Value = serde_json::from_str(&stdin)?;
+            let csca = parse_cert_der(&hex::decode(v["csca_der"].as_str().unwrap())?)?;
+            let dsc = parse_cert_der(&hex::decode(v["dsc_der"].as_str().unwrap())?)?;
+            match verify_cert_signature(
+                &csca.spki_der,
+                &dsc.tbs_cert_der,
+                &dsc.cert_signature,
+                &dsc.sig_algorithm_oid,
+                &dsc.sig_digest_oid,
+            ) {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(e) => serde_json::json!({ "error": format!("{:#}", e) }),
+            }
+        }
+        _ => anyhow::bail!("usage: sp1_reference prove|decode|dsc < json"),
+    };
+    println!("{}", out);
+    Ok(())
 }

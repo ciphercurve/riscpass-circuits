@@ -1,0 +1,24 @@
+//! Circuit entrypoint for the ICAO 9303 passport-verification circuit,
+//! for one DSC signature algorithm: {{NAME}}.
+//!
+//! Generated from `ICAO9303/src/main.nr.tmpl` by `variants.py`.
+//! Reads a [`PassportInput`] witness, runs [`ICAO9303::prove`], and returns
+//! the resulting [`PassportProof`] journal.
+
+use ICAO9303::{prove, DisclosureRequest, PassportInput, PassportProof};
+use ICAO9303::verify::{{VERIFY_FN}};
+use utils::get_array_slice;
+
+global EC: u32 = 700;
+global SA: u32 = 256;
+
+fn main(
+    input: PassportInput<EC, SA>,
+    request: pub DisclosureRequest,
+    // The user's identity key: a public input, so the proof is bound to it.
+    public_key: pub [u8; 32],
+    {{KEY_PARAMS}}
+) -> pub PassportProof {
+    let _ = public_key;
+    prove::<{{H_SA}}, _, _, _, _>(input, request, {{DSC_KEY}}, |hash| {{VERIFY_CALL}})
+}

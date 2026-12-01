@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "src/circuits",
-    "src/circuits/ICAO9303",
     "src/core-crypto",
     "src/elliptic-curves",
     "src/elliptic-curves/bp512",

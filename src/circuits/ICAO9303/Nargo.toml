@@ -1,0 +1,13 @@
+[package]
+name = "ICAO9303"
+type = "lib"
+compiler_version = ">=1.0.0"
+
+[dependencies]
+sha1 = { tag = "v0.11", git = "https://github.com/zac-williamson/sha1" }
+sha256 = { tag = "v0.3.0", git = "https://github.com/noir-lang/sha256" }
+sha512 = { tag = "v0.2.0", git = "https://github.com/zkpassport/sha512" }
+bignum = { tag = "v0.10.0", git = "https://github.com/noir-lang/noir-bignum" }
+rsa = { tag = "v0.11.1", git = "https://github.com/zkpassport/noir_rsa" }
+sig_check_ecdsa = { tag = "noir-v1.0.0-beta.22", git = "https://github.com/zkpassport/circuits", directory = "src/noir/lib/sig-check/ecdsa" }
+utils = { tag = "noir-v1.0.0-beta.22", git = "https://github.com/zkpassport/circuits", directory = "src/noir/lib/utils" }

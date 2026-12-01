@@ -3,3 +3,11 @@
 # Claude Code
 .claude/
 .DS_Store
+
+# Noir: generated per-algorithm circuits (src/circuits/variants.py)
+src/circuits/variants/
+**/Prover.toml
+__pycache__/
+
+# Compiled circuits: rebuild with src/circuits/variants.py --compile (see SHA256SUMS)
+artifacts/noir/*.json
