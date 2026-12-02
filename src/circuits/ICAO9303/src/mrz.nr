@@ -118,14 +118,19 @@ fn number<let N: u32>(s: [u8; N], start: u32, len: u32) -> u32 {
 
 /// Parse the EF.DG1 raw bytes and return the MRZ data.
 ///
-/// DG1 structure:
-///   APPLICATION 1 (0x61) {
-///     APPLICATION 31 (0x5F 0x1F)  — MRZ string, 88 or 90 chars
-///   }
+/// DG1 structure (both lengths fit in one byte):
+///
+/// | byte    | value     | meaning                                  |
+/// |---------|-----------|------------------------------------------|
+/// | 0       | 61        | APPLICATION 1 (EF.DG1)                   |
+/// | 1       | len + 3   | outer length                             |
+/// | 2..4    | 5F 1F     | APPLICATION 31 (MRZ string)              |
+/// | 4       | len       | MRZ length: 88 (TD3) or 90 (TD1)         |
+/// | 5..5+len| ...       | the MRZ characters                       |
 pub fn parse_dg1(dg1: [u8; DG1_MAX], dg1_len: u32) -> MrzData {
     assert(dg1[0] == 0x61, "DG1: expected APPLICATION 1 (0x61)");
     assert((dg1[2] == 0x5F) & (dg1[3] == 0x1F), "DG1: MRZ string (tag 0x5F1F) not found");
-    let len = dg1[4] as u32;
+    let len = dg1[4] as u32; // MRZ length
     assert((len == 88) | (len == 90), "MRZ: unexpected total length (expected 88 or 90)");
     assert(dg1[1] as u32 == len + 3, "DG1: bad outer length");
     assert(dg1_len == len + 5, "DG1: bad length");
@@ -133,7 +138,7 @@ pub fn parse_dg1(dg1: [u8; DG1_MAX], dg1_len: u32) -> MrzData {
     let mut raw = [0; MRZ_MAX];
     for i in 0..MRZ_MAX {
         if i < len {
-            raw[i] = dg1[5 + i];
+            raw[i] = dg1[5 + i]; // after the 5 header bytes
         }
     }
     MrzData { raw, len }

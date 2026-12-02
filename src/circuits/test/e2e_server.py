@@ -151,7 +151,8 @@ def main(variants):
 
             def expect(name, rec, reason):
                 err = rec.get("error") or ""
-                hit = reason in err or (reason == "INVALID" and "Proof verification failed" in err)
+                reasons = reason if isinstance(reason, tuple) else (reason,)
+                hit = any(r in err for r in reasons) or (reason == "INVALID" and "Proof verification failed" in err)
                 check(f"{v}: rejects {name}", rec["status"] == "failed" and hit,
                       f"-> {rec.get('error')}")
 
@@ -179,10 +180,24 @@ def main(variants):
             other = cases[(n + 1) % len(cases)]
             _, _, other_dsc, _ = prepare(other[1], reveal, (18, today), bytes(32))
             expect("proof with another DSC", submit(circuit, raw.hex(), other_dsc.hex(), k),
-                   "does not match the key")
+                   ("does not match the key", "DSC key is"))  # other size: rejected earlier
             raw, k = fresh(0xC0 + n)
-            wrong = "ecdsa_p256_sha256" if v != "ecdsa_p256_sha256" else "rsa_pkcs1_2048_sha256"
+            # same key type and size, other hash: only the vk can tell
+            base, h = v.rsplit("_", 1)
+            wrong = f"{base}_{'sha384' if h != 'sha384' else 'sha256'}"
             expect("proof under another circuit's vk", submit(wrong, raw.hex(), dsc.hex(), k), "INVALID")
+            # a circuit for another kind of key (a brainpoolP512r1 x || y is
+            # as long as an RSA-1024 modulus), or another key size
+            raw, k = fresh(0xE0 + n)
+            if v.startswith("rsa"):
+                other_type = "ecdsa_brainpoolP512r1_sha256"
+                other_size = "rsa_pkcs1_4096_sha256" if "4096" not in v else "rsa_pkcs1_2048_sha256"
+            else:
+                other_type = "rsa_pkcs1_1024_sha256"
+                other_size = "ecdsa_p521_sha256" if "521" not in v else "ecdsa_p256_sha256"
+            expect("DSC key used as another key type", submit(other_type, raw.hex(), dsc.hex(), k), "DSC key")
+            raw, k = fresh(0xF0 - 8 + n)
+            expect("DSC key used as another key size", submit(other_size, raw.hex(), dsc.hex(), k), "DSC key is")
             k = bytes([0xD0 + n] * 32)
             _, w2, _, _ = prepare(p, [False] * 8, (18, today), k)
             proof2, _ = prove(circuit, w2, tmp)

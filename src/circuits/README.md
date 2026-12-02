@@ -38,16 +38,160 @@ What moved out of the circuit and why:
 * ECDSA signatures are normalized to low-s before proving (Noir's P-256 black
   box requires it; `(r, n - s)` is the same signature).
 
+## Data layouts
+
+Everything the circuit reads is at a fixed position or at an offset the
+prover supplies and the circuit checks. The same tables are in the source,
+next to the code that reads them.
+
+### Private inputs (`PassportInput`, `common.nr`)
+
+Arrays are zero-padded to their maximum size; `*_len` is the real length
+(the hash functions check the padding is zero).
+
+| field                   | type       | what it is                                             |
+|-------------------------|------------|--------------------------------------------------------|
+| `dg1`, `dg1_len`        | [u8; 95]   | raw EF.DG1                                             |
+| `e_content`, `e_content_len` | [u8; 700] | SOD eContent (LDSSecurityObject, holds the DG hashes) |
+| `dg1_hash_offset`       | u32        | where DG1's hash starts in `e_content`                 |
+| `dg_hash_len`           | u32        | LDS digest size 20/28/32/48/64, checked against the OID |
+| `signed_attrs`, `signed_attrs_len` | [u8; 256] | SOD signedAttrs re-tagged as SET (the signed bytes) |
+| `content_type_offset`   | u32        | where the contentType attribute starts in `signed_attrs` |
+| `message_digest_offset` | u32        | where the messageDigest attribute starts in `signed_attrs` |
+
+Plus per variant: the DSC key (RSA modulus + Barrett parameter + exponent,
+or EC x || y) and the SOD signature.
+
+### What the circuit checks, in order (`lib.nr` `prove`)
+
+| step | check                                                         | file       |
+|------|---------------------------------------------------------------|------------|
+| 1    | DSC signature over hash(signedAttrs)                          | `verify.nr` |
+| 2    | signedAttrs: contentType = LDS, messageDigest = hash(eContent) | `sod.nr`   |
+| 3    | eContent: hash algorithm OID; DG1 entry = hash(DG1)           | `sod.nr`   |
+| 4    | DG1 is `61 L 5F1F L' <MRZ>`, MRZ 88 or 90 chars               | `mrz.nr`   |
+| 5    | outputs: uid = sha256(DG1), country, dsc_key_hash, disclosed MRZ, age check | `lib.nr` |
+
+### signedAttrs (`sod.nr`)
+
+contentType attribute, at `content_type_offset`, matched byte for byte:
+
+| bytes  | value                              | meaning                          |
+|--------|------------------------------------|----------------------------------|
+| 0..11  | `06 09 2A 86 48 86 F7 0D 01 09 03` | OID 1.2.840.113549.1.9.3 contentType |
+| 11..13 | `31 08`                            | SET, 8 bytes                     |
+| 13..21 | `06 06 67 81 08 01 01 01`          | OID 2.23.136.1.1.1 LDS Security Object |
+
+messageDigest attribute, at `message_digest_offset` (H = signature digest size):
+
+| bytes     | value                              | meaning                        |
+|-----------|------------------------------------|--------------------------------|
+| 0..11     | `06 09 2A 86 48 86 F7 0D 01 09 04` | OID 1.2.840.113549.1.9.4 messageDigest |
+| 11        | `31`                               | SET                            |
+| 12        | H + 2                              | exactly one value              |
+| 13        | `04`                               | OCTET STRING                   |
+| 14        | H                                  | digest length                  |
+| 15..15+H  | digest                             | must equal hash(eContent)      |
+
+### eContent / LDSSecurityObject (`sod.nr`)
+
+L = length of the outer SEQUENCE header (2, 3 or 4 bytes):
+
+| bytes   | value        | meaning                                   |
+|---------|--------------|-------------------------------------------|
+| 0       | `30`         | SEQUENCE                                  |
+| 1..L    | length       | `ll`, `81 ll` or `82 ll ll`               |
+| L..L+3  | `02 01 vv`   | version INTEGER                           |
+| L+3     | `30`         | hashAlgorithm SEQUENCE                    |
+| L+5..   | `06 ...`     | hash OID, must match `dg_hash_len`        |
+
+DG1's entry, `dg1_hash_offset` pointing at the hash (h = LDS digest size):
+
+| byte (relative) | value  | meaning              |
+|-----------------|--------|----------------------|
+| -7              | `30`   | SEQUENCE             |
+| -6              | h + 5  | SEQUENCE length      |
+| -5, -4          | `02 01`| INTEGER, 1 byte      |
+| -3              | `01`   | data group number 1  |
+| -2, -1          | `04` h | OCTET STRING, h bytes |
+| 0..h            | hash   | must equal hash(DG1) |
+
+The prover picks the offsets, but every byte checked is under the DSC
+signature, so it can only point at what the issuer signed. Each pattern is
+an OID plus tags and lengths, and the messageDigest and DG1 entries must
+also be followed by a matching hash, so pointing anywhere else would need a
+hash preimage.
+
+### DG1 and the MRZ (`mrz.nr`)
+
+| bytes      | value    | meaning                               |
+|------------|----------|---------------------------------------|
+| 0          | `61`     | APPLICATION 1                         |
+| 1          | len + 3  | outer length                          |
+| 2..4       | `5F 1F`  | MRZ tag                               |
+| 4          | len      | 88 (TD3 passport) or 90 (TD1 ID card) |
+| 5..5+len   | MRZ      |                                       |
+
+MRZ character ranges per revealable field (end exclusive); characters
+outside these (check digits, optional data) are never revealed:
+
+| field           | TD3 (2 x 44) | TD1 (3 x 30) |
+|-----------------|--------------|--------------|
+| document_type   | 0..2         | 0..2         |
+| country         | 2..5         | 2..5         |
+| name            | 5..44        | 60..90       |
+| document_number | 44..53       | 5..14        |
+| nationality     | 54..57       | 45..48       |
+| date_of_birth   | 57..63       | 30..36       |
+| sex             | 64..65       | 37..38       |
+| date_of_expiry  | 65..71       | 38..44       |
+
+### Public inputs (218 field elements, one byte or bool each)
+
+This is what the server and `passport-verify verify-record` decode
+(`noir.rs` `NoirJournal::from_proof`). A proof is
+`[u32 BE count][count x 32-byte fields][proof]`.
+
+| index    | count | field                                   | set by   |
+|----------|-------|-----------------------------------------|----------|
+| 0        | 8     | request.reveal_fields                   | server   |
+| 8        | 1     | request.age_check                       | server   |
+| 9        | 1     | request.minimum_age                     | server   |
+| 10       | 8     | request.reference_date (YYYYMMDD)       | server   |
+| 18       | 32    | public_key (the user's key)             | user     |
+| 50       | 1     | verified (always 1)                     | circuit  |
+| 51       | 32    | uid = sha256(DG1)                       | circuit  |
+| 83       | 3     | issuing_country                         | circuit  |
+| 86       | 32    | dsc_key_hash                            | circuit  |
+| 118      | 90    | disclosed MRZ (`<` where not revealed)  | circuit  |
+| 208      | 1     | age_check_result.minimum_age            | circuit  |
+| 209      | 8     | age_check_result.reference_date         | circuit  |
+| 217      | 1     | age_check_result.is_over_age            | circuit  |
+
+`dsc_key_hash` is sha256 of the RSA modulus or the EC point x || y. The
+verifier also checks the DSC's key type and size match the circuit (a
+brainpoolP512r1 x || y is as long as an RSA-1024 modulus).
+
 ## Build
 
 ```bash
-python3 src/circuits/variants.py --compile        # -> artifacts/noir/<name>.json
+python3 src/circuits/variants.py --compile --check  # -> artifacts/noir/<name>.json (~1 h)
 # verification keys (passport-mono): passport-verify vk artifacts/noir artifacts/noir
-(cd artifacts/noir && sha256sum -c SHA256SUMS)     # reproducible build check
 ```
 
-The compiled circuits (~330 MB) are not committed; their hashes are in
-`artifacts/noir/SHA256SUMS`, the verification keys are committed.
+The compiled circuits (~330 MB) are not committed; the verification keys
+are. Two hash lists in `artifacts/noir`:
+
+| file                  | hashes                     | changes when                       |
+|-----------------------|----------------------------|------------------------------------|
+| `BYTECODE_SHA256SUMS` | bytecode + ABI             | the circuit changes                |
+| `SHA256SUMS`          | the whole compiled JSON    | also on comment-only edits (the JSON embeds the source) |
+
+`--check` compares a fresh build with `BYTECODE_SHA256SUMS`: that is the
+reproducibility check. `SHA256SUMS` lists the exact files served at
+`riscpass.com/circuits/`, which the app (1.3.0) pins in its manifest; they
+were built at commit 1bfadee. Later commits that only touch comments and
+docs keep the bytecode identical, so those files stay valid.
 
 ## Review
 

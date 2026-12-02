@@ -3,13 +3,19 @@
 ICAO9303/src/main.nr.tmpl, then (with --compile) build them all and copy the
 artifacts to ../../artifacts/noir/<name>.json.
 
+--check (after --compile, or on its own after `nargo compile` in variants/)
+compares each circuit's bytecode + ABI with artifacts/noir/BYTECODE_SHA256SUMS.
+That is the check that matters: a compiled JSON also embeds the source text
+(file_map), so editing a comment changes the JSON's SHA-256 (SHA256SUMS, what
+the app pins) without changing the circuit.
+
 The Rust/SP1 circuit dispatched on the signature OID at runtime
 (core-crypto `verify_cert_signature`); a Noir circuit has a fixed shape, so
 the same dispatch happens here at generation time, and the app picks the
 circuit by name (see `name()` below -- the app and server use the same
 naming).
 """
-import pathlib, shutil, subprocess, sys
+import hashlib, json, pathlib, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "variants"
@@ -101,6 +107,19 @@ def generate(only=None):
     return members
 
 
+def bytecode_hash(path):
+    """SHA-256 of the circuit itself: bytecode + ABI, without debug info/source."""
+    j = json.loads(pathlib.Path(path).read_text())
+    return hashlib.sha256((j["bytecode"] + json.dumps(j["abi"], sort_keys=True)).encode()).hexdigest()
+
+
+def check(members):
+    want = dict(l.split()[::-1] for l in (ARTIFACTS / "BYTECODE_SHA256SUMS").read_text().splitlines())
+    bad = [m for m in members if bytecode_hash(OUT / "target" / f"{m}.json") != want.get(m)]
+    print(f"bytecode check: {len(members) - len(bad)}/{len(members)} identical" + (f", differ: {bad}" if bad else ""))
+    return not bad
+
+
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     members = generate(set(args) or None)
@@ -111,3 +130,5 @@ if __name__ == "__main__":
         for m in members:
             shutil.copy(OUT / "target" / f"{m}.json", ARTIFACTS / f"{m}.json")
         print(f"copied {len(members)} artifacts to {ARTIFACTS}")
+    if "--check" in sys.argv and not check(members):
+        sys.exit(1)
