@@ -188,10 +188,12 @@ are. Two hash lists in `artifacts/noir`:
 | `SHA256SUMS`          | the whole compiled JSON    | also on comment-only edits (the JSON embeds the source) |
 
 `--check` compares a fresh build with `BYTECODE_SHA256SUMS`: that is the
-reproducibility check. `SHA256SUMS` lists the exact files served at
-`riscpass.com/circuits/`, which the app (1.3.0) pins in its manifest; they
-were built at commit 1bfadee. Later commits that only touch comments and
-docs keep the bytecode identical, so those files stay valid.
+reproducibility check. `SHA256SUMS` is the full `nargo compile` output as of
+commit 1bfadee. The app does not use either list directly: riscpass-mobile
+`tool/sync_circuits.sh` strips each circuit to `noir_version`, `abi` and
+`bytecode`, serves those at `riscpass.com/circuits/`, and pins their SHA-256
+in `assets/noir/manifest.json`. Comment-only changes here therefore don't
+affect the app.
 
 ## Review
 
