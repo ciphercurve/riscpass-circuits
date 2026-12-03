@@ -6,7 +6,7 @@
 //! offsets, but every byte checked here is covered by the DSC signature, so
 //! all it can do is point at bytes the issuer signed.
 //!
-//! Byte layouts: see the tables below and `src/circuits/README.md`.
+//! Byte layouts: see the tables below and `README.md` (repo root).
 
 use crate::common::PassportInput;
 use crate::verify::compute_hash;
