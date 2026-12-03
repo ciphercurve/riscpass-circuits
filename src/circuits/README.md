@@ -179,8 +179,8 @@ python3 src/circuits/variants.py --compile --check  # -> artifacts/noir/<name>.j
 # verification keys (passport-mono): passport-verify vk artifacts/noir artifacts/noir
 ```
 
-The compiled circuits (~330 MB) are not committed; the verification keys
-are. Two hash lists in `artifacts/noir`:
+The compiled circuits (`artifacts/noir/<name>.json`, ~330 MB) and their
+verification keys (`<name>.vk`) are committed. Two hash lists in `artifacts/noir`:
 
 | file                  | hashes                     | changes when                       |
 |-----------------------|----------------------------|------------------------------------|

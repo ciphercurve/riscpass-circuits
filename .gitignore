@@ -9,5 +9,3 @@ src/circuits/variants/
 **/Prover.toml
 __pycache__/
 
-# Compiled circuits: rebuild with src/circuits/variants.py --compile (see SHA256SUMS)
-artifacts/noir/*.json
